@@ -12,6 +12,9 @@ What matters:
   0xEA. These 13 commands, with the timings seen on the bus, are `UNLOCK`. Only the last 0xEA really saves (the
   others arrive while locked): it stores the fallback effect, a rainbow, which the keyboard shows when nobody sends it
   a canvas. It saves once per unlock, so unlocks are limited: one a minute and 48 a day.
+- **Behind a KVM switch.** At each switch the keyboard, mouse and headset are plugged in together, and the hub can
+  spend seconds with errors while they come up. An unlock sent then does not take. So the unlock waits until no new
+  HID device has appeared for 3 s (20 s at most), and one that did not take is tried once more after 15 s.
 - A locked keyboard answers each canvas page with a report 5; a free one does not. That is how a lock is detected.
 - `packet` lets through reads, the canvas and, only inside the unlock, its 13 exact packets. Never 0xA0, 0xA1, 0xA4
   or 0xA5, and never another 0xA6, 0xEA or effect.
@@ -67,7 +70,11 @@ NOTICE_WAIT_S = 0.05        # when locked, each page brings a report 5 within 5 
 BETWEEN_UNLOCKS_S = 60.0    # each unlock saves once in the keyboard's memory: never two in a row
 UNLOCKS_A_DAY = 48          # nor more than this in 24 hours: a KVM switch plugs the keyboard in again at every switch
 NOTICES_IN_A_ROW = 50       # frames in a row with a report 5 (2 s): it locked again without being unplugged
+RETRY_FAILED_S = 15.0       # an unlock that did not take is tried once more before the minute (it did not save)
+USB_QUIET_S = 3.0           # before an unlock: no new HID device for this long
+USB_WAIT_MAX_S = 20.0       # and never wait longer than this
 _unlocks = []               # times (monotonic) of the unlocks of this run
+_failed = [0]               # unlocks in a row that did not take
 
 
 class Forbidden(ValueError):
@@ -125,6 +132,18 @@ def ioc(number, size):
 HIDIOCSFEATURE = ioc(0x06, SIZE)
 
 
+def hid_created(folder="/dev"):
+    """When (wall clock) each hidraw node appeared: udev sets its owner and mode when a device is plugged in. Only the
+    time is looked at, never what the device sends."""
+    times = []
+    for path in glob.glob(os.path.join(folder, "hidraw*")):
+        try:
+            times.append(os.stat(path).st_ctime)
+        except OSError:
+            pass
+    return times
+
+
 def find(root="/sys/class/hidraw"):
     """The node of interface 2. Found by identity: the hidraw number changes when the keyboard is plugged in again."""
     mark = "0003:0000%04X:0000%04X" % (VID, PID)
@@ -149,22 +168,37 @@ class KeyboardLights:
     `refresh_s`."""
 
     def __init__(self, path=None, ioctl=fcntl.ioctl, read=os.read, sleep=time.sleep, clock=time.monotonic,
-                 open_=os.open, close=os.close):
+                 open_=os.open, close=os.close, hid_nodes=None, wall_clock=time.time):
         self.path = path or find()
         if not self.path:
             raise FileNotFoundError("XPG SORCERER keyboard 125f:730e not found")
         self._ioctl, self._read, self._sleep, self._clock, self._close = ioctl, read, sleep, clock, close
+        self._hid_nodes, self._wall_clock = hid_nodes or hid_created, wall_clock
         self._in_a_row = 0
         self.unlocked = False
         self.fd = open_(self.path, os.O_RDWR | os.O_NONBLOCK)
         try:
             if self.locked():
+                self.wait_for_quiet_usb()
                 self.unlock()
                 if self.locked():
+                    _failed[0] += 1
                     raise Locked("the keyboard is still locked after the unlock")
+                _failed[0] = 0
         except BaseException:
             self.close()
             raise
+
+    def wait_for_quiet_usb(self):
+        """Behind a KVM switch every device arrives at once, and the hub can spend seconds with errors (11 s were seen
+        while a mouse came up). An unlock sent then does not take, so this waits until no new HID device has appeared
+        for USB_QUIET_S, at most USB_WAIT_MAX_S."""
+        end = self._clock() + USB_WAIT_MAX_S
+        while self._clock() < end:
+            left = USB_QUIET_S - (self._wall_clock() - max(self._hid_nodes(), default=0.0))
+            if left <= 0:
+                return
+            self._sleep(min(left, end - self._clock()))
 
     def _send(self, p, unlock=False):
         """Every packet goes through here, and through the allow-list again."""
@@ -202,8 +236,9 @@ class KeyboardLights:
     def unlock(self):
         now = self._clock()
         del _unlocks[:-UNLOCKS_A_DAY]
-        if _unlocks and now - _unlocks[-1] < BETWEEN_UNLOCKS_S:
-            raise Locked("keyboard locked; the last unlock was less than %d s ago" % BETWEEN_UNLOCKS_S)
+        between = RETRY_FAILED_S if _failed[0] == 1 else BETWEEN_UNLOCKS_S
+        if _unlocks and now - _unlocks[-1] < between:
+            raise Locked("keyboard locked; the last unlock was less than %d s ago" % between)
         if len(_unlocks) >= UNLOCKS_A_DAY and now - _unlocks[0] < 86400:
             raise Locked("keyboard locked; there were already %d unlocks in 24 hours" % UNLOCKS_A_DAY)
         _unlocks.append(now)

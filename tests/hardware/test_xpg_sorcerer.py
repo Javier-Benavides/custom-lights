@@ -8,6 +8,7 @@ from luces.hardware import xpg_sorcerer as xpg
 
 GOLD = (255, 137, 4)
 NEVER = (0xA0, 0xA1, 0xA4, 0xA5)
+EPOCH = 1_800_000_000.0     # the fake's wall clock is its monotonic clock plus this
 
 
 class FakeKeyboard:
@@ -15,6 +16,7 @@ class FakeKeyboard:
 
     def __init__(self, locked=True):
         self.locked, self.sent, self.queue, self.t, self.saves = locked, [], [], 0.0, 0
+        self.nodes = []         # wall-clock times at which the hidraw nodes appeared
 
     def ioctl(self, fd, request, p, *rest):
         assert request == xpg.HIDIOCSFEATURE
@@ -38,10 +40,40 @@ class FakeKeyboard:
     def clock(self):
         return self.t
 
+    def wall_clock(self):
+        return EPOCH + self.t
+
+    def hid_nodes(self):
+        return self.nodes
+
     def open(self):
         with contextlib.redirect_stderr(io.StringIO()):       # the unlock says so on stderr
             return xpg.KeyboardLights("/dev/fake", ioctl=self.ioctl, read=self.read, sleep=self.sleep, clock=self.clock,
-                                      open_=lambda *a: 3, close=lambda fd: None)
+                                      open_=lambda *a: 3, close=lambda fd: None, hid_nodes=self.hid_nodes,
+                                      wall_clock=self.wall_clock)
+
+
+class KvmKeyboard(FakeKeyboard):
+    """Behind a KVM switch: a full unlock frees it, except the first `fail` ones, which arrive while the hub has errors
+    and do not take. `starts` records when each unlock began."""
+
+    def __init__(self, locked=True, fail=0, nodes=()):
+        super().__init__(locked)
+        self.fail, self.nodes, self.starts = fail, list(nodes), []
+
+    def ioctl(self, fd, request, p, *rest):
+        p = bytes(p)
+        if p == xpg._build(bytes.fromhex("a6")) and (not self.starts or self.t - self.starts[-1] > 9):
+            self.starts.append(self.t)
+        if p[1] == 0xEA and self.sent and self.sent[-1] == xpg._build(bytes.fromhex("a305014b640000ff")):
+            self.sent.append(p)
+            self.saves += 1
+            if self.fail:
+                self.fail -= 1
+            else:
+                self.locked = False
+            return
+        super().ioctl(fd, request, p, *rest)
 
 
 class Packets(unittest.TestCase):
@@ -95,6 +127,7 @@ class Packets(unittest.TestCase):
 class KeyboardLights(unittest.TestCase):
     def setUp(self):
         xpg._unlocks.clear()
+        xpg._failed[0] = 0
 
     def test_free_it_saves_nothing(self):
         fake = FakeKeyboard(locked=False)
@@ -162,6 +195,69 @@ class KeyboardLights(unittest.TestCase):
                 os.makedirs(os.path.join(root, "class", f"hidraw{n}"))
                 os.symlink(hid, os.path.join(root, "class", f"hidraw{n}", "device"))
             self.assertEqual(xpg.find(os.path.join(root, "class")), "/dev/hidraw2")
+
+
+class KvmSwitch(unittest.TestCase):
+    """At each switch the keyboard, mouse and headset arrive together and the hub can spend seconds with errors."""
+
+    def setUp(self):
+        xpg._unlocks.clear()
+        xpg._failed[0] = 0
+
+    def test_it_waits_for_the_usb_to_be_quiet(self):
+        fake = KvmKeyboard(nodes=[EPOCH - 600, EPOCH - 1])      # the mouse appeared 1 s before the keyboard opened
+        self.assertTrue(fake.open().unlocked)
+        self.assertGreaterEqual(fake.starts[0], xpg.USB_QUIET_S - 1)
+        self.assertLess(fake.starts[0], xpg.USB_QUIET_S - 0.5)
+
+    def test_it_waits_20_s_at_most(self):
+        fake = KvmKeyboard()
+        fake.hid_nodes = lambda: [fake.wall_clock()]             # something new appears all the time
+        fake.open()
+        self.assertGreaterEqual(fake.starts[0], xpg.USB_WAIT_MAX_S)
+        self.assertLess(fake.starts[0], xpg.USB_WAIT_MAX_S + 1)
+
+    def test_a_free_keyboard_does_not_wait(self):
+        fake = KvmKeyboard(locked=False, nodes=[EPOCH])
+        self.assertFalse(fake.open().unlocked)
+        self.assertLess(fake.t, 0.5)
+        self.assertEqual(fake.saves, 0)
+
+    def test_an_unlock_that_did_not_take_is_tried_again_after_15_s(self):
+        fake = KvmKeyboard(fail=1)
+        with self.assertRaises(xpg.Locked):
+            fake.open()
+        fake.t += 5                                               # the emitter tries again every 5 s
+        with self.assertRaises(xpg.Locked):                       # not yet
+            fake.open()
+        self.assertEqual(len(fake.starts), 1)
+        fake.t += 10
+        self.assertTrue(fake.open().unlocked)
+        self.assertEqual(len(fake.starts), 2)
+        self.assertLess(fake.starts[1] - fake.starts[0], 30)
+        self.assertEqual(xpg._failed[0], 0)
+
+    def test_after_two_failures_it_waits_the_full_minute(self):
+        fake = KvmKeyboard(fail=2)
+        with self.assertRaises(xpg.Locked):
+            fake.open()
+        fake.t += xpg.RETRY_FAILED_S
+        with self.assertRaises(xpg.Locked):
+            fake.open()
+        self.assertEqual(len(fake.starts), 2)
+        fake.t += xpg.RETRY_FAILED_S
+        with self.assertRaises(xpg.Locked):                       # a third try is not the quick one
+            fake.open()
+        self.assertEqual(len(fake.starts), 2)
+        fake.t += xpg.BETWEEN_UNLOCKS_S
+        self.assertTrue(fake.open().unlocked)
+        self.assertEqual(len(fake.starts), 3)
+
+    def test_no_hidraw_folder_means_no_nodes(self):
+        with tempfile.TemporaryDirectory() as root:
+            self.assertEqual(xpg.hid_created(os.path.join(root, "missing")), [])
+            open(os.path.join(root, "hidraw3"), "w").close()
+            self.assertEqual(len(xpg.hid_created(root)), 1)
 
 
 if __name__ == "__main__":

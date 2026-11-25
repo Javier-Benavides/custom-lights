@@ -42,6 +42,7 @@ They follow a zone of the board's chip, so today they need the chip working.
 
 - The service draws the per-key canvas, which is never saved, every 40 ms. With no frames, the keyboard goes back to its stored effect.
 - **It locks each time it is plugged in:** it takes commands but neither redraws nor saves. The service sees this (a locked keyboard answers each frame with a report) and sends the unlock its vendor's software sends at start: 13 commands, about 9 s. The last command saves the fallback effect, a rainbow, once. So there is at most one unlock a minute and 48 a day.
+- **Behind a KVM switch** the keyboard, mouse and headset arrive together at each switch, and the hub can spend seconds with errors. An unlock sent then does not take. So the service first waits until no new HID device has appeared for 3 s (20 s at most), and an unlock that did not take is tried once more after 15 s instead of a minute.
 - Never `0xA0`, `0xA1`, `0xA4` or `0xA5` (info, profile state, key map, macros). Profile changes and saves go only in the 13 exact packets of the unlock.
 - **Privacy:** interface 2 also carries a report with the keys being pressed. The service only counts those reports and never reads them, and it has no network. `system/install.sh` grants access to that interface only if `[keyboard]` is enabled: turn it on, then run the installer again.
 - `floor` keeps a little light on the keys at night or with the scene off. Above the floor nothing changes.
